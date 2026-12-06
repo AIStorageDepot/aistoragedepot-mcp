@@ -34,14 +34,17 @@ gh release create v<version> --target "$(git rev-parse HEAD)" --title "v<version
 # one-off: grab the publisher for your platform from
 # https://github.com/modelcontextprotocol/registry/releases/latest
 mcp-publisher validate
-mcp-publisher login github --token "$(gh auth token)"
+mcp-publisher login github        # device-code flow: approve in a browser signed in as aistoragedepot-admin
 mcp-publisher publish
 mcp-publisher logout
 ```
 
 Notes:
-- `login github` normally opens a browser device flow; `--token` skips that entirely, and the
-  token needs **no** repository scopes (the registry never reads code).
+- `login github` uses GitHub's device-code flow: open the link it prints (a private window avoids a
+  browser already signed in as another account), sign in as `aistoragedepot-admin`, enter the code.
+  `--token "$(gh auth token)"` no longer works: since late 2026 the registry rejects that OAuth token
+  type with a 401 ("This type of token is not accepted"). `--token` still takes a classic personal
+  access token (`ghp_…`), which needs **no** repository scopes (the registry never reads code).
 - The server is registered under the **personal** namespace
   `io.github.aistoragedepot-admin/*`, so the publishing token must belong to that user. GitHub
   Actions OIDC would grant the *repository owner's* namespace (`io.github.AIStorageDepot/*`),
@@ -52,7 +55,7 @@ Notes:
 ## Verify
 
 ```bash
-gh release view v<version> --json tagName,isLatest
+gh release view v<version> --json tagName,isDraft,publishedAt   # older gh has no isLatest field
 curl -s "https://registry.modelcontextprotocol.io/v0/servers?search=aistoragedepot"
 ```
 
