@@ -13,6 +13,11 @@ Your stored content shows up where you actually work:
   into context on demand.
 - **Tools** → `search_library(query)` and `get_item(id)` let an agent find and fetch
   anything in your library programmatically.
+- **Skills** → in clients that support Skills over MCP (Claude and Claude Code, in beta), every Skill
+  item you haven't muted shows up in the client's own skill list as `aisd:<name>`, and the model loads
+  the right one by its description — no need to tell it to use AIStorageDepot. When the same skill is in
+  several of your libraries, the closest copy wins: personal, then team, then company. Needs
+  AIStorageDepot 1.0.18 or later on the server side (the hosted site already is).
 
 ## Try it with no account (sample mode)
 

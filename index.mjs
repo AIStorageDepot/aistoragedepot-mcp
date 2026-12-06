@@ -6,6 +6,7 @@
 //   • Prompts   — prompt-format items, with their [fields] surfaced as prompt arguments.
 //   • Resources — every item (rules, docs, skills, configs, prompts) readable by URI.
 //   • Tools     — search_library(query) and get_item(id).
+//   • Skills    — Skill items, as MCP skills (Skills over MCP), for clients that load them.
 //
 // Auth + target are configured via env:
 //   AISD_TOKEN     (required)  a token from AIStorageDepot → Settings → API tokens.
@@ -20,6 +21,7 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 
 const BASE_URL = (process.env.AISD_BASE_URL || "https://www.aistoragedepot.com").replace(/\/+$/, "");
 
@@ -70,6 +72,48 @@ async function rpc(method, params = {}) {
   }
   if (data?.error) throw new Error(data.error.message || `AIStorageDepot MCP error ${data.error.code}`);
   return data?.result;
+}
+
+// TOKEN mode, Skills over MCP only: the same forwarding WITH the user's token. The skill catalog — and its
+// rule that the closest library wins (personal, then team, then company) — lives in ONE place, the server;
+// this package just relays it. Errors keep their JSON-RPC code so the SDK passes it on (e.g. -32602).
+async function authRpc(method, params = {}) {
+  const res = await fetch(`${BASE_URL}/api/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json", Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
+  });
+  if (res.status === 401) throw new Error("AIStorageDepot rejected the token (401) — check AISD_TOKEN.");
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`AIStorageDepot /api/mcp → HTTP ${res.status}`);
+  }
+  if (data?.error) {
+    const e = new Error(data.error.message || `AIStorageDepot MCP error ${data.error.code}`);
+    e.code = data.error.code;
+    throw e;
+  }
+  return data?.result;
+}
+
+// The server's skill catalog. A server that predates skills (self-hosted before 1.0.18) answers -32601:
+// that means "no skills", not an error. Cached briefly, like the library snapshot.
+const SKILLS_EXTENSION = "io.modelcontextprotocol/skills";
+const NO_SKILLS = { resultType: "complete", skills: [], ttlMs: 0, cacheScope: "private" };
+let skillsCache = { at: 0, result: null };
+async function skillsList() {
+  if (skillsCache.result && Date.now() - skillsCache.at < 30_000) return skillsCache.result;
+  let result;
+  try {
+    result = await authRpc("skills/list");
+  } catch (e) {
+    if (e.code !== -32601) throw e;
+    result = NO_SKILLS;
+  }
+  skillsCache = { at: Date.now(), result };
+  return result;
 }
 
 async function api(path) {
@@ -253,20 +297,29 @@ function missingRequiredPreamble(placeholders, requiredFields = [], args = {}, d
 // "aisd" (2026-07-12): some clients namespace slash commands by the server name —
 // /aisd:command beats typing /aistoragedepot:command. (Users who registered the
 // server under another key keep their own prefix; this is the self-reported name.)
+// Connect-time guidance. Sample mode: using the free public sample means accepting the Terms. Token mode
+// (mirrors the hosted server): WHEN to check the library — tool descriptions only say how — which is what
+// lets a model reach for it without being told "use the aisd server". Token mode also declares Skills
+// over MCP; the skills themselves come from the server (see authRpc).
+const ANON_INSTRUCTIONS =
+  "Free public AIStorageDepot sample — no account required. Using it means you accept the Terms at https://www.aistoragedepot.com/terms. Create a free account at https://www.aistoragedepot.com for your own & team library.";
+const INSTRUCTIONS =
+  "AIStorageDepot holds this user's own library of prompts, rules, skills, docs and templates, across their personal, team and company libraries. Check it before writing something from scratch: when the user mentions a saved or named prompt, rule, template or skill, refers to how they or their team usually do something, or asks for a task their library may already cover, call search_library with one or two distinctive words, then get_item to read the best match. When the same item exists in several libraries, use the closest copy: personal before team before company. Skill items are also offered as skills, and items the user marked \"/\" as prompts (slash commands). If an item is a fill-in template, ask the user for any missing [fields] before using it.";
 const server = new Server(
-  { name: "aisd", version: "0.6.0" },
+  { name: "aisd", version: "0.7.0" },
   {
-    capabilities: { resources: {}, prompts: {}, tools: {} },
-    // Sample mode (no token): tell the client once, at connect, that using the free public
-    // sample constitutes acceptance of the Terms. Token mode keeps its normal init (no notice).
-    ...(ANON
-      ? {
-          instructions:
-            "Free public AIStorageDepot sample — no account required. Using it means you accept the Terms at https://www.aistoragedepot.com/terms. Create a free account at https://www.aistoragedepot.com for your own & team library.",
-        }
-      : {}),
+    capabilities: { resources: {}, prompts: {}, tools: {}, ...(ANON ? {} : { extensions: { [SKILLS_EXTENSION]: {} } }) },
+    instructions: ANON ? ANON_INSTRUCTIONS : INSTRUCTIONS,
   },
 );
+
+// ---- Skills over MCP (token mode): relayed from the server, which owns the catalog ----
+const SkillsListRequestSchema = z.object({ method: z.literal("skills/list"), params: z.object({}).passthrough().optional() });
+const SkillsGetRequestSchema = z.object({ method: z.literal("skills/get"), params: z.object({ uri: z.string() }).passthrough() });
+if (!ANON) {
+  server.setRequestHandler(SkillsListRequestSchema, async () => skillsList());
+  server.setRequestHandler(SkillsGetRequestSchema, async (req) => authRpc("skills/get", { uri: req.params.uri }));
+}
 
 // If an item includes @aisd:<slug> references, ask the API to inline them for THIS user (access-
 // controlled server-side). Only called when the item declares references, so most reads skip it.
@@ -298,6 +351,9 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
 server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
   if (ANON) return rpc("resources/read", { uri: req.params.uri });
   const { uri } = req.params;
+  // A skill's SKILL.md comes from the server, byte for byte — the client checks it against the digest
+  // the catalog published.
+  if (uri.startsWith("skill://")) return authRpc("resources/read", { uri });
   const id = uri.replace(/^aisd:\/\/item\//, "");
   const { items } = await snapshot();
   const it = items.find((x) => x.id === id);
@@ -311,7 +367,13 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
   const prompts = [];
   const snap = await snapshot();
   const wsNames = new Map(snap.workspaces.map((w) => [w.id, w.name]));
+  // A client that loads skills already offers Skill items (as skills, also callable by name): don't list
+  // them a second time as slash commands — but only when the server actually serves skills. Names come
+  // from the full index either way, so GetPrompt resolves identically for every client.
+  const hideSkills =
+    !!server.getClientCapabilities()?.extensions?.[SKILLS_EXTENSION] && ((await skillsList().catch(() => NO_SKILLS)).skills?.length ?? 0) > 0;
   for (const [name, it] of scopedPromptIndex(snap)) {
+    if (hideSkills && it.type?.slug === "skill") continue;
     const am = argMap(it.placeholders);
     const req = requiredArgNames(it.placeholders, it.requiredFields, it.fieldDefaults);
     prompts.push({
