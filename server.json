@@ -3,7 +3,7 @@
   "name": "io.github.aistoragedepot-admin/aistoragedepot-mcp",
   "title": "AIStorageDepot",
   "description": "Prompt, rules, skills & docs library over MCP. No token = read-only sample of the public library.",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "repository": {
     "url": "https://github.com/AIStorageDepot/aistoragedepot-mcp",
     "source": "github"
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@aistoragedepot/mcp",
-      "version": "0.7.0",
+      "version": "1.0.0",
       "transport": {
         "type": "stdio"
       },

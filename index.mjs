@@ -305,20 +305,28 @@ const ANON_INSTRUCTIONS =
   "Free public AIStorageDepot sample — no account required. Using it means you accept the Terms at https://www.aistoragedepot.com/terms. Create a free account at https://www.aistoragedepot.com for your own & team library.";
 const INSTRUCTIONS =
   "AIStorageDepot holds this user's own library of prompts, rules, skills, docs and templates, across their personal, team and company libraries. Check it before writing something from scratch: when the user mentions a saved or named prompt, rule, template or skill, refers to how they or their team usually do something, or asks for a task their library may already cover, call search_library with one or two distinctive words, then get_item to read the best match. When the same item exists in several libraries, use the closest copy: personal before team before company. Skill items are also offered as skills, and items the user marked \"/\" as prompts (slash commands). If an item is a fill-in template, ask the user for any missing [fields] before using it.";
-const server = new Server(
-  { name: "aisd", version: "0.7.0" },
-  {
-    capabilities: { resources: {}, prompts: {}, tools: {}, ...(ANON ? {} : { extensions: { [SKILLS_EXTENSION]: {} } }) },
-    instructions: ANON ? ANON_INSTRUCTIONS : INSTRUCTIONS,
-  },
-);
+const SERVER_INFO = { name: "aisd", version: "1.0.0" };
+const CAPABILITIES = { resources: {}, prompts: {}, tools: {}, ...(ANON ? {} : { extensions: { [SKILLS_EXTENSION]: {} } }) };
+const server = new Server(SERVER_INFO, { capabilities: CAPABILITIES, instructions: ANON ? ANON_INSTRUCTIONS : INSTRUCTIONS });
+
+// Every handler is registered twice over: with the SDK, for clients that open with `initialize`
+// (protocol 2025-11-25 and earlier), and in MODERN, for clients on protocol 2026-07-28 (see the end of
+// this file). Same function either way, so both eras get identical answers.
+const MODERN = new Map();
+function handle(method, schema, fn) {
+  server.setRequestHandler(schema, fn);
+  MODERN.set(method, fn);
+}
+// A client's capabilities: per request in the modern era (_meta), from `initialize` in the legacy one.
+const META_CAPS = "io.modelcontextprotocol/clientCapabilities";
+const clientCaps = (req) => req?.params?._meta?.[META_CAPS] ?? server.getClientCapabilities();
 
 // ---- Skills over MCP (token mode): relayed from the server, which owns the catalog ----
 const SkillsListRequestSchema = z.object({ method: z.literal("skills/list"), params: z.object({}).passthrough().optional() });
 const SkillsGetRequestSchema = z.object({ method: z.literal("skills/get"), params: z.object({ uri: z.string() }).passthrough() });
 if (!ANON) {
-  server.setRequestHandler(SkillsListRequestSchema, async () => skillsList());
-  server.setRequestHandler(SkillsGetRequestSchema, async (req) => authRpc("skills/get", { uri: req.params.uri }));
+  handle("skills/list", SkillsListRequestSchema, async () => skillsList());
+  handle("skills/get", SkillsGetRequestSchema, async (req) => authRpc("skills/get", { uri: req.params.uri }));
 }
 
 // If an item includes @aisd:<slug> references, ask the API to inline them for THIS user (access-
@@ -334,7 +342,7 @@ async function resolveBody(it) {
 }
 
 // ---- Resources: every item, readable at aisd://item/<id> ----
-server.setRequestHandler(ListResourcesRequestSchema, async () => {
+handle("resources/list", ListResourcesRequestSchema, async () => {
   if (ANON) return rpc("resources/list");
   const { items, workspaces } = await snapshot();
   const wsNames = new Map(workspaces.map((w) => [w.id, w.name]));
@@ -348,7 +356,7 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
   };
 });
 
-server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
+handle("resources/read", ReadResourceRequestSchema, async (req) => {
   if (ANON) return rpc("resources/read", { uri: req.params.uri });
   const { uri } = req.params;
   // A skill's SKILL.md comes from the server, byte for byte — the client checks it against the digest
@@ -362,7 +370,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
 });
 
 // ---- Prompts: prompt-format items, [fields] → arguments ----
-server.setRequestHandler(ListPromptsRequestSchema, async () => {
+handle("prompts/list", ListPromptsRequestSchema, async (req) => {
   if (ANON) return rpc("prompts/list");
   const prompts = [];
   const snap = await snapshot();
@@ -371,7 +379,7 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
   // them a second time as slash commands — but only when the server actually serves skills. Names come
   // from the full index either way, so GetPrompt resolves identically for every client.
   const hideSkills =
-    !!server.getClientCapabilities()?.extensions?.[SKILLS_EXTENSION] && ((await skillsList().catch(() => NO_SKILLS)).skills?.length ?? 0) > 0;
+    !!clientCaps(req)?.extensions?.[SKILLS_EXTENSION] && ((await skillsList().catch(() => NO_SKILLS)).skills?.length ?? 0) > 0;
   for (const [name, it] of scopedPromptIndex(snap)) {
     if (hideSkills && it.type?.slug === "skill") continue;
     const am = argMap(it.placeholders);
@@ -391,7 +399,7 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
   return { prompts };
 });
 
-server.setRequestHandler(GetPromptRequestSchema, async (req) => {
+handle("prompts/get", GetPromptRequestSchema, async (req) => {
   if (ANON) return rpc("prompts/get", { name: req.params.name, arguments: req.params.arguments || {} });
   const it = scopedPromptIndex(await snapshot()).get(req.params.name);
   if (!it) throw new Error(`Unknown prompt: ${req.params.name}`);
@@ -404,7 +412,7 @@ server.setRequestHandler(GetPromptRequestSchema, async (req) => {
 });
 
 // ---- Tools: search + fetch ----
-server.setRequestHandler(ListToolsRequestSchema, async () => {
+handle("tools/list", ListToolsRequestSchema, async () => {
   if (ANON) return rpc("tools/list");
   return {
   tools: [
@@ -439,7 +447,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   };
 });
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
+handle("tools/call", CallToolRequestSchema, async (req) => {
   const { name, arguments: args } = req.params;
   if (ANON) return rpc("tools/call", { name, arguments: args || {} });
   try {
@@ -501,6 +509,69 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
 });
 
+// ---- Protocol 2026-07-28 ("modern") over stdio ----
+// A modern client opens with server/discover instead of initialize, and every request carries its
+// protocol version and capabilities in params._meta. Claude Code probes this way first and reads
+// Skills over MCP only from a server that answers the probe: answered with "method not found", it
+// falls back to initialize and lists no skills (seen in a traffic capture, 2026-12-07). The SDK
+// release this package uses only speaks the legacy era, so modern requests are answered here, by the
+// same handlers, and everything else still goes through the SDK untouched.
+const MODERN_VERSIONS = ["2026-07-28"];
+const META_VERSION = "io.modelcontextprotocol/protocolVersion";
+const META_SERVER = "io.modelcontextprotocol/serverInfo";
+const CACHEABLE = new Set(["server/discover", "tools/list", "prompts/list", "resources/list", "resources/templates/list", "resources/read"]);
+MODERN.set("server/discover", async () => ({
+  supportedVersions: MODERN_VERSIONS,
+  capabilities: CAPABILITIES,
+  instructions: ANON ? ANON_INSTRUCTIONS : INSTRUCTIONS,
+}));
+MODERN.set("ping", async () => ({}));
+
+// What a modern result carries on top of the legacy one: resultType, the server's identity in _meta,
+// and caching hints on list/read results (the tool list is the same for everyone; the library is not).
+function modernResult(method, result) {
+  const r = { ...(result || {}) };
+  if (r.resultType === undefined) r.resultType = "complete";
+  if (CACHEABLE.has(method) && r.ttlMs === undefined) {
+    Object.assign(r, ANON ? { ttlMs: 300_000, cacheScope: "public" } : method === "tools/list" ? { ttlMs: 3_600_000, cacheScope: "public" } : { ttlMs: 60_000, cacheScope: "private" });
+  }
+  r._meta = { ...(r._meta || {}), [META_SERVER]: SERVER_INFO };
+  return r;
+}
+
+const isModern = (msg) =>
+  !!msg && typeof msg === "object" && typeof msg.method === "string" && typeof msg.params?._meta?.[META_VERSION] === "string";
+
+async function handleModern(msg) {
+  const { id, method, params = {} } = msg;
+  if (id === undefined || id === null) return; // no client notifications are defined in this era
+  const reply = (body) => transport.send({ jsonrpc: "2.0", id, ...body });
+  const meta = params._meta;
+  const version = meta[META_VERSION];
+  if (!MODERN_VERSIONS.includes(version)) {
+    return reply({ error: { code: -32022, message: "Unsupported protocol version", data: { supported: MODERN_VERSIONS, requested: version } } });
+  }
+  if (!meta[META_CAPS] || typeof meta[META_CAPS] !== "object") {
+    return reply({ error: { code: -32602, message: `Missing required _meta field "${META_CAPS}".` } });
+  }
+  const fn = MODERN.get(method);
+  if (!fn) return reply({ error: { code: -32601, message: `Method not found: ${method}` } });
+  try {
+    return reply({ result: modernResult(method, await fn({ method, params })) });
+  } catch (err) {
+    return reply({ error: { code: Number.isSafeInteger(err?.code) ? err.code : -32603, message: err?.message || "Internal error" } });
+  }
+}
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
+// Route modern requests to handleModern; hand everything else to the SDK exactly as before.
+const sdkOnMessage = transport.onmessage;
+transport.onmessage = (message, extra) => {
+  if (isModern(message)) {
+    handleModern(message).catch((err) => console.error(`AISD: modern request failed: ${err?.message || err}`));
+    return;
+  }
+  sdkOnMessage?.(message, extra);
+};
 console.error(`AIStorageDepot MCP server connected → ${BASE_URL}`);
